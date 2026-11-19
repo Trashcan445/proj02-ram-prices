@@ -1,0 +1,16 @@
+---
+title: "RAM Price Data Management"
+author: "Pano Klironomos"
+format: pdf
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+
+ram <- read_csv("data/ramlist-ram-price-index.csv")
+
+glimpse(ram)
+```
