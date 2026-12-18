@@ -7,10 +7,40 @@ execute:
   message: false
 ---
 
+# Setup
+
 ```{r}
 library(tidyverse)
+library(tidymodels)
 
 ram <- read_csv("data/ramlist-ram-price-index.csv")
 
 glimpse(ram)
+```
+
+# Data preparation
+
+```{r}
+range(ram$date)
+nrow(ram)
+colSums(is.na(ram))
+```
+
+```{r}
+ram_long <- ram |>
+  select(date, ddr4_price_per_gb, ddr5_price_per_gb) |>
+  pivot_longer(
+    cols = c(ddr4_price_per_gb, ddr5_price_per_gb),
+    names_to = "ram_generation",
+    values_to = "price_per_gb"
+  ) |>
+  mutate(
+    ram_generation = recode(ram_generation,
+      ddr4_price_per_gb = "DDR4",
+      ddr5_price_per_gb = "DDR5"
+    ),
+    days = as.numeric(date - min(date))
+  )
+
+glimpse(ram_long)
 ```

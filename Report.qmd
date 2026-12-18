@@ -1,0 +1,628 @@
+---
+title: "Predicting RAM Prices: Buy Now or Wait?"
+author: "Pano Klironomos"
+date: "December 17, 2026"
+format:
+  pdf:
+    echo: false
+    fontsize: 11pt
+    geometry: margin=1in
+    fig-pos: H
+  html:
+    echo: true
+fig-width: 6.5
+fig-height: 3.5
+fig-align: center
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(tidymodels)
+library(gtsummary)
+
+ram <- read_csv("data/ramlist-ram-price-index.csv")
+
+ram_long <- ram |>
+  select(date, ddr4_price_per_gb, ddr5_price_per_gb) |>
+  pivot_longer(
+    cols = c(ddr4_price_per_gb, ddr5_price_per_gb),
+    names_to = "ram_generation",
+    values_to = "price_per_gb"
+  ) |>
+  mutate(
+    ram_generation = recode(ram_generation,
+      ddr4_price_per_gb = "DDR4",
+      ddr5_price_per_gb = "DDR5"
+    ),
+    days = as.numeric(date - min(date))
+  )
+```
+
+# Introduction
+
+Rising RAM prices have made it difficult for PC gamers to upgrade their hardware and run the latest games. I set out to predict future RAM prices to try to help gamers decide if they should buy now or wait. I am a PC builder and gamer, so this topic is something I have a personal interest in.
+
+RAM prices have been skyrocketing partly due to increased demand from AI development. This volatile, fast-moving field is one of the reasons predicting RAM prices may be difficult, as they are tied to real-world politics and technological advances. I expected to find that DDR5 prices had increased more than DDR4 prices and that RAM prices would be difficult to model, but hoped I could still find something actionable from the analysis.
+
+My research question is: How has price per gigabyte changed over time for DDR4 and DDR5 RAM, and how can these trends be used to predict future prices?
+
+# Data Source
+
+I got my data from RamList, a website that tracks and compares computer memory prices. RamList collects data from public retail listings on Newegg, eBay, Walmart, and Best Buy. Amazon prices are not included in the historical data because of restrictions on how RamList can store them (RamList, Price Index Methodology).
+
+The data ranges from June 1 to December 14, 2026 (197 days). I downloaded it as a CSV file from RamList. One row represents one day of pricing data, which includes DDR4 and DDR5 prices per GB and median kit prices.
+
+I chose this dataset specifically because it provides historical retail pricing information for RAM kits that PC builders will need to buy. Price per GB also allows me to compare RAM kits of different capacities.
+
+A potential weakness is that the dataset contains only about 6 months of data, but the strain on the RAM supply from AI development has been worsening for years.
+
+{{< pagebreak >}}
+
+# Data Preparation
+
+I imported the CSV using `read_csv()` and looked at the data using `glimpse()`. There are 197 rows and 10 variables. There were no missing values or repeated dates, so I did not have to remove any rows.
+
+```{r}
+#| label: data-checks
+#| output: false
+glimpse(ram)
+nrow(ram)
+ncol(ram)
+n_distinct(ram$date)
+sum(is.na(ram))
+```
+
+The original data was in wide format, meaning that DDR4 and DDR5 prices were in separate columns. I used `select()` to keep the date and price per GB for both DDR4 and DDR5. I did not need the other columns for my models.
+
+```{r}
+#| label: wide-example
+ram |>
+  select(Date = date,
+         `DDR4 (USD/GB)` = ddr4_price_per_gb,
+         `DDR5 (USD/GB)` = ddr5_price_per_gb) |>
+  slice_head(n = 1) |>
+  knitr::kable(digits = 2)
+```
+
+I used `pivot_longer()` to put both prices into a single column called `price_per_gb`. I added a column called `ram_generation` to identify whether the price is for DDR4 or DDR5. I renamed the values to DDR4 and DDR5 using `recode()`. This made it easier to graph and compare prices by RAM generation.
+
+```{r}
+#| label: long-example
+ram_long |>
+  arrange(date, ram_generation) |>
+  slice_head(n = 2) |>
+  select(Date = date,
+         Generation = ram_generation,
+         `Price (USD/GB)` = price_per_gb,
+         Days = days) |>
+  knitr::kable(digits = 2)
+```
+
+After this, the dataset contains 394 rows, with 197 for DDR4 and 197 for DDR5. I also created a variable called `days`, which is the number of days since June 1. I needed a numerical value for time to use it as the predictor in the regressions.
+
+{{< pagebreak >}}
+
+# Analysis Methods
+
+My response variable is the price of RAM per GB in USD. My predictor variable is the number of days since June 1. I made separate models for DDR4 and DDR5.
+
+I first looked at summary statistics and graphs to see how prices had changed over time.
+
+I chose linear regression because I was familiar with it from my statistics class. I also tried quadratic regression to see if a curve would fit the data better than a straight line. I used `linear_reg()` in tidymodels to fit both types of regression, adding days squared as a predictor in the quadratic model.
+
+I held back the last 30 days of data to test the models. I used the first 167 days (June 1–November 14) to fit the models and then predicted the prices for the last 30 days (November 15–December 14). This way, I could see how well the models predicted prices that they had not seen before.
+
+I used R-squared to see how well the models fit the training data and mean absolute error (MAE) to see how far off the predictions were from the actual prices in the testing data.
+
+$$
+\mathrm{MAE} = \frac{1}{n}\sum_{i=1}^{n}|y_i-\hat{y}_i|
+$$
+
+The MAE is the average absolute difference between the predicted and actual prices. A lower MAE means the model did a better job predicting prices. I compared both models to a baseline that assumes prices stay the same during the testing period.
+
+I then fit both regression models again using the whole dataset to see what they would predict one month and one year into the future. I of course do not have the actual future prices to test these predictions against.
+
+{{< pagebreak >}}
+
+# Results
+
+## Univariate Summaries
+
+The table below compares summary statistics for DDR4 and DDR5.
+
+```{r}
+ram_long |>
+  select(ram_generation, price_per_gb) |>
+  tbl_summary(
+    by = ram_generation,
+    statistic = all_continuous() ~ c(
+      "{mean} ({sd})",
+      "{median} ({p25}, {p75})",
+      "{min}, {max}"
+    ),
+    type = all_continuous() ~ "continuous2",
+    label = price_per_gb ~ "Price per GB (USD)"
+  ) |>
+  as_kable()
+```
+
+```{r}
+#| label: plot-boxplot
+#| fig-height: 3.4
+ggplot(ram_long, aes(x = ram_generation, y = price_per_gb,
+                     fill = ram_generation)) +
+  geom_boxplot() +
+  labs(
+    title = "Price Distribution by RAM Generation",
+    x = "RAM Generation",
+    y = "Price per GB (USD)"
+  ) +
+  theme(legend.position = "none")
+```
+
+The average price per GB was 17.52 USD for DDR5 and 7.11 USD for DDR4. DDR5 also had a higher standard deviation, meaning its prices varied more. The DDR4 boxplot is very narrow because half of its prices fall between 7.25 and 7.41 USD/GB. The lower points are from earlier in the dataset.
+
+{{< pagebreak >}}
+
+## RAM Prices Over Time
+
+```{r}
+#| label: plot-trend
+ggplot(ram_long, aes(x = date, y = price_per_gb,
+                     color = ram_generation)) +
+  geom_line() +
+  labs(
+    title = "RAM Prices Over Time",
+    x = "Date",
+    y = "Price per GB (USD)",
+    color = "RAM Generation"
+  ) +
+  theme_minimal()
+```
+
+The trend that stood out to me was that DDR4 had a large jump in price in June and stayed fairly steady after that. DDR5 also had a jump in June, but continued to increase in September and October before dropping slightly at the end of the dataset.
+
+```{r}
+#| label: endpoint-comparison
+ram_long |>
+  arrange(date) |>
+  group_by(ram_generation) |>
+  summarise(
+    `June 1 (USD/GB)` = first(price_per_gb),
+    `Dec 14 (USD/GB)` = last(price_per_gb),
+    `Change (%)` = (last(price_per_gb) / first(price_per_gb) - 1) * 100,
+    .groups = "drop"
+  ) |>
+  rename(Generation = ram_generation) |>
+  knitr::kable(digits = 2)
+```
+
+Overall, DDR4 increased by about 32% and DDR5 increased by about 67%. This is what I expected to find, though the prices of both generations did not increase at a constant rate.
+
+{{< pagebreak >}}
+
+## Linear Regression
+
+The solid lines are actual prices and the dashed lines are the prices predicted by the models. The dotted line shows where the training data ends.
+
+```{r}
+cutoff <- max(ram_long$date) - 30
+
+ram_train <- ram_long |>
+  filter(date <= cutoff)
+
+ram_test <- ram_long |>
+  filter(date > cutoff)
+
+ddr4_model <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days,
+      data = filter(ram_train, ram_generation == "DDR4"))
+
+ddr5_model <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days,
+      data = filter(ram_train, ram_generation == "DDR5"))
+```
+
+```{r}
+#| label: plot-linear
+#| fig-height: 2.15
+ram_predictions <- bind_rows(
+  augment(ddr4_model,
+    new_data = filter(ram_long, ram_generation == "DDR4")),
+  augment(ddr5_model,
+    new_data = filter(ram_long, ram_generation == "DDR5"))
+)
+
+ggplot(ram_predictions, aes(x = date, color = ram_generation)) +
+  geom_line(aes(y = price_per_gb)) +
+  geom_line(aes(y = .pred), linetype = "dashed") +
+  geom_vline(xintercept = cutoff, linetype = "dotted") +
+  labs(
+    x = "Date",
+    y = "Price per GB (USD)",
+    color = "RAM Generation"
+  ) +
+  theme_minimal(base_size = 10)
+```
+
+The DDR5 model predicts an increase of about 0.05 USD per GB per day, compared to 0.008 for DDR4. The DDR4 model keeps predicting an increase even though the actual price was fairly steady.
+
+## Quadratic Regression
+
+```{r}
+ddr4_quad <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days + I(days^2),
+      data = filter(ram_train, ram_generation == "DDR4"))
+
+ddr5_quad <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days + I(days^2),
+      data = filter(ram_train, ram_generation == "DDR5"))
+```
+
+```{r}
+#| label: plot-quadratic
+#| fig-height: 2.15
+ram_quad_predictions <- bind_rows(
+  augment(ddr4_quad,
+    new_data = filter(ram_long, ram_generation == "DDR4")),
+  augment(ddr5_quad,
+    new_data = filter(ram_long, ram_generation == "DDR5"))
+)
+
+ggplot(ram_quad_predictions, aes(x = date, color = ram_generation)) +
+  geom_line(aes(y = price_per_gb)) +
+  geom_line(aes(y = .pred), linetype = "dashed") +
+  geom_vline(xintercept = cutoff, linetype = "dotted") +
+  labs(
+    x = "Date",
+    y = "Price per GB (USD)",
+    color = "RAM Generation"
+  ) +
+  theme_minimal(base_size = 10)
+```
+
+```{r}
+tibble(
+  RAM = c("DDR4", "DDR5"),
+  `Linear R-squared` = c(
+    glance(ddr4_model)$r.squared,
+    glance(ddr5_model)$r.squared
+  ),
+  `Quadratic R-squared` = c(
+    glance(ddr4_quad)$r.squared,
+    glance(ddr5_quad)$r.squared
+  )
+) |>
+  knitr::kable(digits = 3)
+```
+
+Quadratic regression gave me a higher R-squared for both DDR4 and DDR5. The difference was much bigger for DDR4. However, the model predicts a much bigger drop in DDR4 prices than what actually happened during the test period.
+
+{{< pagebreak >}}
+
+## Model Prediction Accuracy
+
+I compared both regression models to a baseline that assumes the prices stay the same during the test period.
+
+```{r}
+#| label: plot-model-error
+baseline <- ram_train |>
+  filter(date == cutoff) |>
+  select(ram_generation, price_per_gb) |>
+  rename(.pred = price_per_gb)
+
+ram_baseline_predictions <- ram_test |>
+  left_join(baseline, by = "ram_generation")
+
+model_comparison <- bind_rows(
+  ram_predictions |>
+    filter(date > cutoff) |>
+    mutate(model = "Linear"),
+
+  ram_quad_predictions |>
+    filter(date > cutoff) |>
+    mutate(model = "Quadratic"),
+
+  ram_baseline_predictions |>
+    mutate(model = "Baseline")
+) |>
+  group_by(ram_generation, model) |>
+  summarise(
+    mae = mean(abs(price_per_gb - .pred)),
+    .groups = "drop"
+  )
+
+ggplot(model_comparison, aes(x = model, y = mae, fill = model)) +
+  geom_col() +
+  facet_wrap(~ram_generation) +
+  labs(
+    title = "Model Prediction Error",
+    subtitle = "Predictions for the final 30 days",
+    x = "Model",
+    y = "Mean Absolute Error (USD/GB)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| label: mae-table
+model_comparison |>
+  pivot_wider(names_from = model, values_from = mae) |>
+  select(Generation = ram_generation, Baseline, Linear, Quadratic) |>
+  knitr::kable(digits = 3)
+```
+
+The baseline did very well with DDR4 because the price hardly changed during the test period. The quadratic model had a higher R-squared than the linear model, but it actually did worse at predicting prices.
+
+For DDR5, the quadratic model predicted prices better than the linear model did, but the baseline was still better. Neither model beat the baseline for either RAM generation.
+
+{{< pagebreak >}}
+
+## 30-Day Forecast
+
+I still wanted to see what the models would predict a month into the future, as I had originally planned. I used all 197 days of data to fit the models again and predicted prices through January 13, 2027. The black lines are the actual prices, the colored solid lines are the fitted models, and the dashed lines are the forecasts.
+
+```{r}
+ddr4_final <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days,
+      data = filter(ram_long, ram_generation == "DDR4"))
+
+ddr5_final <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days,
+      data = filter(ram_long, ram_generation == "DDR5"))
+
+ddr4_quad_final <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days + I(days^2),
+      data = filter(ram_long, ram_generation == "DDR4"))
+
+ddr5_quad_final <- linear_reg() |>
+  set_engine("lm") |>
+  fit(price_per_gb ~ days + I(days^2),
+      data = filter(ram_long, ram_generation == "DDR5"))
+```
+
+```{r}
+current_prices <- ram_long |>
+  filter(date == max(date)) |>
+  select(ram_generation, price_per_gb) |>
+  rename(current_price = price_per_gb)
+
+future <- tibble(
+  date = max(ram_long$date) + (1:30),
+  days = max(ram_long$days) + (1:30)
+)
+
+forecast <- bind_rows(
+  augment(ddr4_final, new_data = future) |>
+    mutate(ram_generation = "DDR4", model = "Linear"),
+
+  augment(ddr5_final, new_data = future) |>
+    mutate(ram_generation = "DDR5", model = "Linear"),
+
+  augment(ddr4_quad_final, new_data = future) |>
+    mutate(ram_generation = "DDR4", model = "Quadratic"),
+
+  augment(ddr5_quad_final, new_data = future) |>
+    mutate(ram_generation = "DDR5", model = "Quadratic"),
+
+  current_prices |>
+    crossing(future) |>
+    rename(.pred = current_price) |>
+    mutate(model = "Baseline")
+)
+```
+
+```{r}
+#| label: plot-forecast-30
+#| fig-height: 2.05
+historical_fits <- bind_rows(
+  augment(ddr4_final,
+    new_data = filter(ram_long, ram_generation == "DDR4")) |>
+    mutate(model = "Linear"),
+
+  augment(ddr5_final,
+    new_data = filter(ram_long, ram_generation == "DDR5")) |>
+    mutate(model = "Linear"),
+
+  augment(ddr4_quad_final,
+    new_data = filter(ram_long, ram_generation == "DDR4")) |>
+    mutate(model = "Quadratic"),
+
+  augment(ddr5_quad_final,
+    new_data = filter(ram_long, ram_generation == "DDR5")) |>
+    mutate(model = "Quadratic")
+)
+
+forecast_lines <- bind_rows(
+  historical_fits |>
+    filter(date == max(date)),
+
+  forecast,
+
+  forecast |>
+    filter(model == "Baseline", date == min(date)) |>
+    mutate(
+      date = max(ram_long$date),
+      days = max(ram_long$days)
+    )
+)
+
+ggplot() +
+  geom_line(
+    data = ram_long,
+    aes(x = date, y = price_per_gb),
+    linewidth = 0.8
+  ) +
+  geom_line(
+    data = historical_fits,
+    aes(x = date, y = .pred, color = model),
+    linewidth = 0.8
+  ) +
+  geom_line(
+    data = forecast_lines,
+    aes(x = date, y = .pred, color = model),
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    xintercept = max(ram_long$date),
+    linetype = "dotted"
+  ) +
+  facet_wrap(~ram_generation, scales = "free_y") +
+  labs(
+    x = "Date",
+    y = "Price per GB (USD)",
+    color = "Model"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "right")
+```
+
+The linear model predicts that DDR4 prices will increase, while the quadratic model predicts that they will decrease. Both models predict an increase in DDR5 prices. I multiplied the predicted price per GB by 32 to estimate the cost of a 32 GB kit.
+
+## One-Year Extrapolation
+
+I thought it would be interesting to see what happened if I used the same models to predict prices a whole year into the future (December 14, 2027).
+
+```{r}
+#| label: plot-forecast-year
+#| fig-height: 2.05
+future_year <- tibble(
+  date = max(ram_long$date) + (0:365),
+  days = max(ram_long$days) + (0:365)
+)
+
+forecast_year <- bind_rows(
+  augment(ddr4_final, new_data = future_year) |>
+    mutate(ram_generation = "DDR4", model = "Linear"),
+
+  augment(ddr5_final, new_data = future_year) |>
+    mutate(ram_generation = "DDR5", model = "Linear"),
+
+  augment(ddr4_quad_final, new_data = future_year) |>
+    mutate(ram_generation = "DDR4", model = "Quadratic"),
+
+  augment(ddr5_quad_final, new_data = future_year) |>
+    mutate(ram_generation = "DDR5", model = "Quadratic"),
+
+  current_prices |>
+    crossing(future_year) |>
+    rename(.pred = current_price) |>
+    mutate(model = "Baseline")
+)
+
+ggplot() +
+  geom_line(
+    data = ram_long,
+    aes(x = date, y = price_per_gb),
+    linewidth = 0.8
+  ) +
+  geom_line(
+    data = historical_fits,
+    aes(x = date, y = .pred, color = model),
+    linewidth = 0.8
+  ) +
+  geom_line(
+    data = forecast_year,
+    aes(x = date, y = .pred, color = model),
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    xintercept = max(ram_long$date),
+    linetype = "dotted"
+  ) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  facet_wrap(~ram_generation, scales = "free_y") +
+  labs(
+    x = "Date",
+    y = "Price per GB (USD)",
+    color = "Model"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "right")
+```
+
+The table below shows the predicted price for a kit of 32 GB of RAM, which a PC builder would buy.
+
+```{r}
+#| label: endpoint-forecasts
+bind_rows(
+  forecast |>
+    filter(date == max(date)) |>
+    mutate(Horizon = "30 days"),
+  forecast_year |>
+    filter(date == max(date)) |>
+    mutate(Horizon = "1 year")
+) |>
+  transmute(
+    Horizon,
+    Generation = ram_generation,
+    model,
+    Estimate = .pred * 32
+  ) |>
+  pivot_wider(names_from = model, values_from = Estimate) |>
+  select(Horizon, Generation, Baseline, Linear, Quadratic) |>
+  knitr::kable(digits = 2)
+```
+
+The two DDR5 models predict very different prices. For DDR4, the quadratic model even predicts a negative price, which obviously cannot happen. Hopefully my Linear 1-year forecast of $1243 doesn't come true because I won't be able to afford a new PC for a while.
+
+# Conclusion
+
+I found that DDR5 prices increased more than DDR4 prices, which was what I expected. DDR4 went up by about 32% and DDR5 went up by about 67% during the period I looked at.
+
+I was hoping that the regression models would be able to give me an idea of what RAM would cost a month from now. When I tested them, assuming that prices stayed the same gave me better predictions than both linear and quadratic regression. The quadratic models fit the training data better, but that did not always mean they could predict new prices better.
+
+Unfortunately, I cannot really use the results of these models to tell PC builders if they should buy RAM now or wait. I think there are too many factors affecting RAM prices to be able to reliably predict them with the models I used.
+
+# Recommendations
+
+If someone wants to upgrade their RAM, I would recommend tracking the price of the kit they want and buy according to their needs rather than relying on these models. 
+
+# What I Would Do Differently
+
+During my presentation, the professor asked why I did not remove the first few weeks of data before the price of RAM had experienced a large jump. I had been working with the entire dataset, but looking at the graphs, I can see why this could help.  If I were to do this again, I would try making a model with only the data after that jump and compare it to my original models.
+
+Some students also asked why I chose linear and quadratic regression instead of other models, like logarithmic regression. I mainly went with the two types of regression that I was familiar with, and did not try other types. A logarithmic regression might help model the increase in price followed by a leveling off, and it would also be interesting to try predicting prices based on the average price over the last few weeks.
+
+If I had more historical data, I would test these models on more than one month of data and compare them to the baseline again. I would also want to look at other variables that might affect RAM prices, such as the supply of RAM and the demand for it from AI development.
+
+{{< pagebreak >}}
+
+# Limitations
+
+I only had about six and a half months of data to work with. I also only tested the models on the last 30 days, so I do not know how the same models would have performed during other months when RAM prices were changing more.
+
+The only predictor I used was time. Even though AI development was one of the reasons I was interested in this topic, I did not actually include any data about AI development or changes in RAM production in my model.
+
+My estimates for the price of a 32 GB kit might differ from the actual price of a specific kit because I calculated them using the predicted price per GB. I also did not calculate prediction intervals, so the forecasts do not show a range of possible prices.
+
+# Ethics and Privacy
+
+My dataset contains publicly available retail prices and no personal information. RamList allows its price index to be used for research with attribution.
+
+I would not recommend someone to make a purchasing decision based on the one-month or one-year forecasts, especially since the regression models did not perform as well as the baseline during the test.
+
+# AI Disclosure
+
+In my proposal, I said I would use ChatGPT for help with R code and possibly for research. I ended up using ChatGPT slightly more than I expected; It helped with some R code, and also helped me decide how to model my data and interpret some results, which went beyond what I initially intended to use it for.
+
+# References
+
+RamList. (2026). *RAM Price Index*. [https://ramlist.com/ram-price-index](https://ramlist.com/ram-price-index). CSV downloaded December 14, 2026.
+
+RamList. (2026). *Price Index Methodology & How to Cite*. [https://ramlist.com/price-index-methodology](https://ramlist.com/price-index-methodology).
